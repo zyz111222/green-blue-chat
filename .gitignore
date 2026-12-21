@@ -1,0 +1,11 @@
+local/
+.env
+*.env
+*.log
+*.jsonl
+*.tar
+*.tar.gz
+*.zip
+*.safetensors
+__pycache__/
+*.py[cod]
