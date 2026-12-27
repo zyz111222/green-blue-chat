@@ -39,6 +39,27 @@ test ! -e "local/$role.tar" && docker save -o "local/$role.tar" "${ids[@]}" && (
 - 两端本地放置完整可信的 `/home/weights/DeepSeek-V4.1-Flash-1214`。启动校验 [三个元数据文件](model.sha256) 和索引中的 48 个非空分片。另用模型发布方清单核对分片内容，仓库未提供完整权重哈希。
 - 原端保留 Triton 卷 `zyz-b99-e3f4bce5-triton` 和 D 侧 DeepGEMM 目录。新机默认独立空缓存，首次可能补编译。可在 local/cluster.env 指定同版本可信的 TRITON_VOLUME 和 D_GEMM_DIR。保留 `/tmp/deep_gemm_jit:/opt/deep_gemm_prebuilt` 搜索顺序。P 使用镜像默认 vLLM 缓存，D 每次创建独立 vLLM 缓存。服务使用 512g shm，预热和计分客户端分别为 12g 和 16g。
 
+## 3-op 预检依赖
+
+3-op 的构建和预检按 [构建与蓝区预检流程](../docs/3op-build-flow.md) 执行。当前交接优先复用现场已有的 `deps_catlass_230` 编译产物，不把 LLVM 或 AscendNPU-IR 下载作为第一步。
+
+蓝区将授权共享挂载中的依赖目录记为 `<catlass-deps>`，并确认下面两个文件存在。
+
+```text
+<catlass-deps>/catlass/__init__.py
+<catlass-deps>/catlass/_mlir/__init__.py
+```
+
+只读导入检查如下。
+
+```bash
+export DEPS_CATLASS_230="<catlass-deps>"
+export PYTHONPATH="${DEPS_CATLASS_230}:<fi-src>:${PYTHONPATH:-}"
+python3 -c 'import catlass._mlir; print(catlass._mlir.__file__)'
+```
+
+实际路径必须落在 `<catlass-deps>/catlass/_mlir/` 下。导入通过只代表依赖可见，仍需完成 `return_plan` 核对和算子预检。
+
 ## 运行配置
 
 | 项目 | [P 原始模板](p/run_dp_template.sh) | [D 原始模板](d/run_dp_template.sh) |

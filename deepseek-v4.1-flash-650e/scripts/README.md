@@ -11,6 +11,16 @@
 | bench.sh p warm16 或 warm128 | P 客户端直接向各 rank 预热，打印实际输入长度，检查新 EPLB 记录 |
 | bench.sh d e128a 等 | 使用一次性 AISBench 容器，run_case.py 读取 /bench，在 /results 下写配置、日志、明细与采样 |
 
+## 3-op 预检入口
+
+3-op 接入使用现场已有的只读脚本 `preflight_gate_mhc_mla.py`。本仓库不把依赖现场路径的脚本副本当作服务启动脚本，完整顺序和标志见 [构建与蓝区预检流程](../docs/3op-build-flow.md)。
+
+```bash
+python3 /path/to/preflight_gate_mhc_mla.py | tee preflight.log
+```
+
+看到 `PRECHECK_PASS` 之前，不进入 `serve.sh`、`proxy.sh` 或压测脚本。预检失败时保留 traceback、源码短 SHA 和镜像标识，追加到 [GREEN.md](../GREEN.md)。
+
 ## 回退
 
 停止发压，查看 D 的 `curl -fsS http://127.0.0.1:1999/healthcheck`，确认 request_num=0，逐个核对两端 /metrics 中 num_requests_running 和 num_requests_waiting 都为 0。用 docker inspect 确认名称、镜像和创建时间属于本次运行。先停代理再停服务。切换 D 只执行 D 端，结束整个实验时两端分别执行。
