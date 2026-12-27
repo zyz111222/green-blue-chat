@@ -44,6 +44,18 @@
 4. `PR #28551` 的 mypy 和 CodeQL 红灯需要单独闭环。远端 CI 红灯和 101 实卡验证是两条独立门禁，不能互相替代。
 5. 每次里程碑完成后马上追加本文件，避免只在聊天线程里报“已启动”或“已完成”。
 
+## 2026-12-27 20:05 CST 追加核验
+
+来源为监督线程最新回读，尚未启动整网服务，也未触碰 `104`。
+
+- 算子级实卡回归：101 上 `T=8192, ratio=1` 的随机非单调合法索引，Prolog→Sparse MLA→Epilogue 的 Eager/ACLGraph 均为 `nan=0, inf=0, graph exact=True`。
+- `T=10240, ratio=1/2` 的真实 NPU Eager/ACLGraph 也已通过。当前线程汇总矩阵为 `T=552/8192/10240`、`ratio=0/1/2`、随机非单调索引，Eager/ACLGraph 均为 `nan=0, inf=0, graph exact=True`。
+- 这组结果只证明算子接入正确性，尚不证明整网 1P1D、128K/1K/90% cache 或纯 P/D QPS 门禁。
+- 当前代码审计发现过一次 Python 合并错误。`attention_run` 路由条件残留未定义 `live_batched`，随后核对 `528b0f6` 后改为保留 `dyn_q` 路径。这个问题必须在最终 commit 与 `git merge-base` 证据中闭环，不能把一次重跑通过等同于分支完整。
+- 当前待回填证据包括 101 八卡各卡原始日志、真实脚本、完整 commit、共同基线、源码 SHA256，以及 `operator_integration_acceptance.md` 的具体记录位置。
+- 本地证据文件：`D:\zyz\项目\aiagent\.tmp\dsv41-28core-overnight\operator_integration_acceptance.md`。补丁暂存：`D:\zyz\项目\aiagent\.tmp\dsv41-28core-overnight\operator_patch\kernels_dynamic_softmax.patch`。
+- 远端 PR !2 的 head、上游 PR #28551 的 mypy/CodeQL 状态仍单独跟踪。没有三方纯 ACLGraph 原始数据，不填写算子收益。没有真实 1P1D，不宣称绿区性能复现。
+- 下一步先完成 `live_batched`/`dyn_q`/`ori_topk_length` 审计并记录共同基线，随后再做真实 1P1D。`104` 继续冻结。
 ## 追加记录
 
 后续记录按时间倒序追加在本行之前，每条都保留上面的必填字段。
