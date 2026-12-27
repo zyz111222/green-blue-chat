@@ -4,7 +4,7 @@
 
 | 项目 | 入口 | 沟通 | 验收 |
 | --- | --- | --- | --- |
-| DeepSeek-V4.1-Flash · 650E | [1P1D 部署](deepseek-v4.1-flash-650e/) | [绿区记录](deepseek-v4.1-flash-650e/GREEN.md) | [1M 与吞吐](deepseek-v4.1-flash-650e/results/) |
+| DeepSeek-V4.1-Flash · 650E | [128K/1K/90% 复现包](deepseek-v4.1-flash-650e/) | [绿区记录](deepseek-v4.1-flash-650e/GREEN.md) | [当前门禁](deepseek-v4.1-flash-650e/results/green-128k1k-gate.md) |
 
 ## 新建项目
 

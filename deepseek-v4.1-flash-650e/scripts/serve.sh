@@ -1,63 +1,68 @@
 #!/usr/bin/env bash
-source "$(dirname "$0")/common.sh"
+set -euo pipefail
+source "$(dirname "$0")/common.sh" "$1"
+profile=${2:-${PROFILE:-green-128k1k}}
+[[ "$profile" == green-128k1k ]] || { echo 'Only the explicit green-128k1k profile is executable here.' >&2; exit 2; }
+[[ "$D_MOE_CORES" == 28 ]] || { echo "D_MOE_CORES must be 28 for green-128k1k, got ${D_MOE_CORES:-unset}" >&2; exit 2; }
 check_host
 require_image "$img"
-(cd "$model" && sha256sum -c "$root/configs/model.sha256")
-python3 - "$model" <<'PY'
-from pathlib import Path
-import sys, json
-base=Path(sys.argv[1])
-shards=set(json.loads((base/'model.safetensors.index.json').read_text())['weight_map'].values())
-if len(shards)!=48 or not all((base/s).is_file() and (base/s).stat().st_size for s in shards):
-    raise SystemExit("Expected 48 non-empty model shards")
-PY
+verify_model
 for mount in /usr/local/Ascend/{driver,firmware} /usr/local/dcmi /usr/local/sbin/npu-smi /etc/{ascend_install.info,hccl_rootinfo.json}; do
   test -e "$mount" || { echo "Missing host mount $mount" >&2; exit 1; }
 done
-idle=$(npu-smi info)
-echo "$idle"
-awk '/98304/{n++;if($(NF-3)>5500)b++}END{exit(n!=8||b>0)}' <<< "$idle"
-test "$(grep -c 'No running processes' <<< "$idle")" = 8
-ports=$(ss -lnt)
-if grep -E ':(710[0-7]|12321|1998|1999|26010|27010) ' <<< "$ports"; then exit 3; fi
-config=$root/configs/$role
-case "$role:${2:-auto}" in
-  p:auto|d:auto) cores=20 ;;
-  d:fixed20|d:fixed28)
-    cores=${2#fixed}
-    config=$(mktemp -d "$root/local/$2.XXXXXXXX")
-    sed 's/--max-model-len 1048576/--max-model-len 1048576 --kv-cache-memory-bytes 8589934592/' \
-      configs/d/run_dp_template.sh > "$config/run_dp_template.sh"
-    echo "172a0f5a4db27a8b8723fdcb226fff96eeeb38ce9ab9c0dd72efafd57f6593d3  $config/run_dp_template.sh" | sha256sum -c - ;;
-  *) echo 'expected p, d, d fixed20 or d fixed28' >&2; exit 2 ;;
-esac
-extra=()
-if [[ "$role" == d ]]; then
-  dg=${D_GEMM_DIR:-$root/local/dg}
-  mkdir -p "$dg"
-  extra=(-e DG_MEGA_MOE_NUM_AI_CORES="$cores" -v "$dg:/tmp/deep_gemm_jit")
+check_cards_idle
+check_ports_free
+if docker inspect "$service" >/dev/null 2>&1; then
+  echo "Container $service already exists. Inspect it manually; this script never removes containers." >&2
+  exit 3
 fi
+config=$root/configs/$role
+extra=(
+  -e "D_MOE_CORES=$D_MOE_CORES"
+  -e "DG_MEGA_MOE_NUM_AI_CORES=$D_MOE_CORES"
+  -e "P_MAX_MODEL_LEN=${P_MAX_MODEL_LEN:-163840}"
+  -e "D_MAX_MODEL_LEN=${D_MAX_MODEL_LEN:-163840}"
+  -e "P_MAX_NUM_BATCHED_TOKENS=${P_MAX_NUM_BATCHED_TOKENS:-8192}"
+  -e "P_MAX_NUM_SEQS=${P_MAX_NUM_SEQS:-24}"
+  -e "D_MAX_NUM_BATCHED_TOKENS=${D_MAX_NUM_BATCHED_TOKENS:-768}"
+  -e "D_MAX_NUM_SEQS=${D_MAX_NUM_SEQS:-128}"
+  -v "${TRITON_VOLUME:-$root/local/triton-$role}:/root/.triton/cache"
+)
+if [[ "$role" == d ]]; then
+  dgemm=${D_GEMM_DIR:-$root/local/dgemm}
+  mkdir -p "$dgemm"
+  extra+=( -v "$dgemm:/tmp/deep_gemm_jit" )
+fi
+for name in DEPS_CATLASS_230 FI_SRC ASCEND8_SRC TLA_DSL CATLASS_CPPGEN THREE_OP_ENABLE THREE_OP_COMMIT; do
+  [[ -n "${!name:-}" ]] && extra+=( -e "$name=${!name}" )
+done
+for src in DEPS_CATLASS_230 FI_SRC ASCEND8_SRC TLA_DSL CATLASS_CPPGEN; do
+  path=${!src:-}
+  [[ -z "$path" ]] || { test -d "$path" || { echo "$src does not exist: $path" >&2; exit 1; }; extra+=( -v "$path:$path:ro" ); }
+done
 docker run -d --pull=never --init --name "$service" --privileged --network host --shm-size 512g \
-  --add-host "${P_NAME:-node-p}:$P_IP" --add-host "${D_NAME:-node-d}:$D_IP" -e P_IP -e D_IP -e NIC \
-  --ulimit nofile=65535:65535 --ulimit memlock=-1:-1 "${extra[@]}" \
-  -v "${TRITON_VOLUME:-gbc-650e-$role-triton}:/root/.triton/cache" \
+  --add-host "${P_NAME:-node-p}:$P_IP" --add-host "${D_NAME:-node-d}:$D_IP" \
+  -e P_IP -e D_IP -e NIC -e P_NAME -e D_NAME -e PROFILE -e MODEL_CONTAINER_PATH \
+  -e OMP_NUM_THREADS="${OMP_NUM_THREADS:-10}" -e P_HCCL_BUFFSIZE="${P_HCCL_BUFFSIZE:-1024}" \
+  -e D_HCCL_BUFFSIZE="${D_HCCL_BUFFSIZE:-1600}" "${extra[@]}" \
+  --ulimit nofile=65535:65535 --ulimit memlock=-1:-1 \
   -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro \
   -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware:ro \
   -v /usr/local/dcmi:/usr/local/dcmi:ro \
   -v /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi:ro \
   -v /etc/ascend_install.info:/etc/ascend_install.info:ro \
   -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json:ro \
-  -v "$model:$model:ro" -v "$config:/opt/dsv41:ro" -w /opt/dsv41 \
+  -v "$MODEL_HOST_PATH:$MODEL_CONTAINER_PATH:ro" \
+  -v "$config:/opt/dsv41:ro" -w /opt/dsv41 \
   -v "$root/scripts/entry.sh:/opt/entry.sh:ro" "$img" bash /opt/entry.sh "$role"
 check_fd "$service"
-while [[ "$(docker inspect -f '{{.State.Running}}' "$service")" == true ]]; do
+for attempt in {1..120}; do
+  [[ "$(docker inspect -f '{{.State.Running}}' "$service")" == true ]] || break
   ok=0
-  for port in {7100..7107}; do
-    if check_health "$host:$port/health"; then ((ok+=1)); fi
-  done
-  echo "$(date -Iseconds) $role $ok/8"
-  if [[ $ok == 8 ]]; then exit 0; fi
+  for port in {7100..7107}; do check_health "$host:$port/health" && ((ok+=1)); done
+  echo "$(date -Iseconds) $role $ok/8 profile=$profile cores=$D_MOE_CORES"
+  [[ "$ok" == 8 ]] && exit 0
   sleep 5
 done
-docker logs --tail 40 "$service"
+docker logs --tail 80 "$service" >&2
 exit 1
