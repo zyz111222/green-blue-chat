@@ -1,35 +1,18 @@
-# 执行位置与退出
+# 脚本入口
 
-从项目根目录运行，顺序见 [快速复现](../README.md)。每次新启动的服务、代理和客户端均以 nofile=65535:65535 运行，再在容器中打印并核对 65535。服务脚本持续检查 8 个 /health。若启动过程异常，在另一终端查看 `docker logs --tail 100 gbc-650e-d` 或对应 P 日志。
+| 脚本 | 用途 |
+|---|---|
+| `bootstrap_fresh_machine.sh` | 创建 `local/cluster.env` 和隔离缓存目录，打印全新机器流程 |
+| `export_artifacts.sh` / `import_artifacts.sh` | 按角色搬运并校验精确 Docker Image ID |
+| `prepare.sh` | 按输入 manifest 校验并复制 AISBench 文件，拒绝覆盖已有目录 |
+| `host_check.sh` | 检查 ARM、Docker、CANN 挂载、权重、空闲卡和端口 |
+| `check_3op_deps.sh` | 只读验证现成 `deps_catlass_230` 和可选预检，不下载 LLVM |
+| `serve.sh` | 以显式 `green-128k1k` 配置启动 8 个 rank，D 固定 28 core |
+| `proxy.sh` | 启动 P 1998 或 D 1999 的本机代理 |
+| `probe.sh` | 做 P-D 配对短探针或 1M 长请求检查 |
+| `bench.sh` | 运行预热和当前目标的三轮 P/D 基准 |
+| `run_case.py` | 执行 AISBench，采集服务指标并保存完整元数据 |
+| `score.py` | 严格校验输出、输入、成功率、缓存率、QPS 和三轮中位数 |
+| `snap.py` | 保存本机 NPU、容器和进程快照 |
 
-| 入口 | 用途 |
-| --- | --- |
-| prepare.sh p 或 d | 在原机校验和暂存私有输入，已有目录时拒绝覆盖 |
-| serve.sh p 或 d | 检查本机 IP、镜像、模型、空闲卡与端口，调用 entry.sh 与角色模板 |
-| proxy.sh p 或 d | P 在回环 1998 启动 multi_proxy.py，D 在回环 1999 启动镜像自带负载均衡代理，均 8 workers |
-| probe.sh pairs 或 long | 在 D 主机验证全部 64 条 KV 通路与冒烟请求，或发送一次合成满窗请求 |
-| bench.sh p warm16 或 warm128 | P 客户端直接向各 rank 预热，打印实际输入长度，检查新 EPLB 记录 |
-| bench.sh d e128a 等 | 使用一次性 AISBench 容器，run_case.py 读取 /bench，在 /results 下写配置、日志、明细与采样 |
-
-## 3-op 预检入口
-
-3-op 接入使用现场已有的只读脚本 `preflight_gate_mhc_mla.py`。本仓库不把依赖现场路径的脚本副本当作服务启动脚本，完整顺序和标志见 [构建与蓝区预检流程](../docs/3op-build-flow.md)。
-
-```bash
-python3 /path/to/preflight_gate_mhc_mla.py | tee preflight.log
-```
-
-看到 `PRECHECK_PASS` 之前，不进入 `serve.sh`、`proxy.sh` 或压测脚本。预检失败时保留 traceback、源码短 SHA 和镜像标识，追加到 [GREEN.md](../GREEN.md)。
-
-## 回退
-
-停止发压，查看 D 的 `curl -fsS http://127.0.0.1:1999/healthcheck`，确认 request_num=0，逐个核对两端 /metrics 中 num_requests_running 和 num_requests_waiting 都为 0。用 docker inspect 确认名称、镜像和创建时间属于本次运行。先停代理再停服务。切换 D 只执行 D 端，结束整个实验时两端分别执行。
-
-```bash
-role=d  # P 机改 p
-docker stop -t 15 "gbc-650e-$role-proxy" && docker stop -t 60 "gbc-650e-$role"
-docker rm "gbc-650e-$role-proxy" "gbc-650e-$role"
-npu-smi info
-```
-
-只移除已停止且确认属于本次实验的容器。保留 local/ 和缓存卷供核对。复原默认配置时用原模板重新启动 D，无需编辑文件。
+所有服务脚本都要求先有 `local/cluster.env`。脚本不会猜测 IP、镜像、模型、用户名或远程路径，不会自动 kill 进程，不会自动拉取私有制品。
