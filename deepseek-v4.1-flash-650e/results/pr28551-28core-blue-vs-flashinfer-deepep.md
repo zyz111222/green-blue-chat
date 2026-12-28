@@ -14,10 +14,10 @@
 | `vllm` | 镜像内置 `0.35.0` | `0.36.0`（纯 Python）+ `meteorjson 3.13.0` |
 | `vllm-ascend` | 镜像内置 | PR #28551 分支 `codex/dsv41-28core-flashinfer-3op-mhc-moe` @ `4cde833`（含 `_zero_tail_rows`、`SymmBuffer(..., base=)`、W4A8 单份 URMA/MTE 权重布局） |
 | `flashinfer-ascend` | 未使用（走镜像内置 Attention/MHC） | 合并 MR !244（`fbb7fe2`）+ MR !239（`236ec51`），`FLASHINFER_AOT_ALL=0` + `ascend-catlass==2.3.0` |
-| `DeepEP` MegaMoE | 镜像内置 `deep_gemm_pod`（`DG_POD_EP8_MESH=1`） | 基于上游 PR #89（`1ffc38c`）的 `zyz111222/DeepEP` `feat/megamoe-base-and-ll-weights` @ `7aa08fd`（新增 `SymmBuffer(..., base=)`、`layout="a4w4_ll"|"a8w4_ll"|"ll"` 预转、`_shared_workspace` 双向同步与双 URMA 保护） |
+| `DeepEP` MegaMoE | 镜像内置 `deep_gemm_pod`（`DG_POD_EP8_MESH=1`） | 基于上游 PR #89（`1ffc38c`）的 `Ascend/DeepEP` PR #97（`feat/megamoe-base-and-ll-weights` @ `2a0ea12`，新增 `SymmBuffer(..., base=)`、`layout="a4w4_ll"|"a8w4_ll"|"ll"` 预转、`_shared_workspace` 双向同步与双 URMA 保护） |
 | 硬件规格 | 8 × Ascend 950DT（`Aicore Count: 28`，标称 `1650 MHz`） | 同规格 8 × Ascend 950DT（`Aicore Count: 28`，标称 `1650 MHz`） |
 | 容器 FD 上限 | `--ulimit nofile=65535:65535`（容器内实测 `65535`） | `--ulimit nofile=65535:65535`（容器内实测 `65535`） |
-| 模型权重 | 本地 `DeepSeek-V4.1-Flash-1017`（`<MODEL_PATH>`，禁止走 `/mnt` 网络盘） | 同权重 `<MODEL_PATH>` |
+| 模型权重 | 本地 `DeepSeek-V4.1-Flash-1214`（`<MODEL_PATH>`，禁止走 `/mnt` 网络盘；首轮 `cg=128` 亦测过 `1017`） | 同权重 `<MODEL_PATH>` |
 
 ---
 
@@ -103,27 +103,44 @@ vllm serve "<MODEL_PATH>" \
 ## 三、整网实测数据汇总
 
 ### 3.1 Pure D（128K/1K，100% 前缀复用，W4A4，28 核，`accept=3.51`，`enable_force_eplb=true`）
-- **压测口径**：`input_len=131073`、`prefix_len=131072`（每卡预热两轮，实测 `cache_hit_rate=0.999992`）、`output_len=1024`（`--ignore-eos`）、`N=4×C`、预序列化 JSON 字节流、`ulimit -n=65535`、`force_close=True`。所有 6 组均 **`failed=0`、`preemptions=0`、0 次运行期 JIT 编译**。
 
-| 并发 `C` (`N=4C`) | 栈 | 耗时 `wall_s` | 全程 QPS | `server_gen_tok_s` | 满批稳态单卡 tok/s（8 卡 QPS） | TPOT P50 / 均值 / P99 (ms) | TTFT P50 (ms) | 压测中实测频率 / 功率 |
-|---:|---|---:|---:|---:|---:|---:|---:|---|
-| **512** (2048) | Blue `50891361642` | `84.43` | `24.26` | `24,835` | `~3,310` (`25.9`) | `19.28 / 19.27 / 20.54` | `1276.5` | `1650 MHz`（尾段 `570W`） |
-| **512** (2048) | **Candidate (FI+DeepEP)** | **`76.63`** | **`26.73`** (`+10.2%`) | **`27,365`** | **`3,600`** (**`28.1`**, `+8.5%`) | **`17.84 / 17.80 / 18.24`** (`-7.5%`) | **`300.8`** | 持续满载降频至 `1375 MHz` @ `778W` |
-| **640** (2560) | Blue `50891361642` | `97.37` | `26.29` | `26,919` | `3,500–3,588` (`27.3–28.0`) | `22.69 / 22.68 / 23.30` | `392.3` | 持续满载降频至 **`1225 MHz`** @ `777W` |
-| **640** (2560) | **Candidate (FI+DeepEP)** | `98.49` | `25.99` | `26,615` | **`3,790–3,816`** (**`29.6–29.8`**, `+7.3%`) | **`21.06 / 22.15 / 29.48`** (`-7.2%` P50) | **`379.5`** | 持续满载降频至 **`1375 MHz`** @ `778W` |
-| **768** (3072) | Blue `50891361642` | `111.48` | `27.56` | `28,215` | `3,667–3,671` (`28.65`) | `26.09 / 26.05 / 26.66` | `451.6` | 功耗墙降频 |
-| **768** (3072) | **Candidate (FI+DeepEP)** | **`109.83`** | **`27.97`** (`+1.5%`) | **`28,638`** | **`3,974`** (**`31.05`**, `+8.3%`) | **`24.66 / 24.69 / 28.60`** (`-5.5%`) | **`398.0`** | 功耗墙降频 |
+#### (A) 对齐绿区 `cg=92 (552)` + `kv_consumer` + `recompute_scheduler_enable=true` + `1214` 权重（2026-12-29 最终同口径对照）
+- **配置要点**：双方完全一致开启 `--kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":27010}'`、`"scheduler_config":{"recompute_scheduler_enable":true}`、`--max-num-seqs 92`、`cudagraph_capture_sizes=[6,12,24,48,96,144,192,240,288,336,384,480,552]`、`max_cudagraph_capture_size=552`、`DeepSeek-V4.1-Flash-1214`，KV 容量对齐（Blue `7.92 GiB` vs Candidate `7.85 GiB`）。Blue 端因 `util=0.93` + `mbt=1024/768` 预热在 `FlashMLA.prefill` 触发 `AICore trap (507015)`，已将 Blue 端对齐至 `util=0.92`、`--max-num-batched-tokens 552`（不影响纯 D 解码批量上限 `92×6=552`）。
+- **压测口径**：`input_len=131073`、`prefix_len=131072`（`cache_hit_rate=0.999985`）、`output_len=1024`（`--ignore-eos`）、`N=4×C`、全 8 组均 **`failed=0`、`preemptions=0`、`accept=3.50`**、0 次运行期 JIT 编译。
 
-- **模型加载与 KV 容量对比（Candidate W4A4）**：`Model loading took 71.5 GiB`（93.5s），`Available KV cache memory: 7.85–7.87 GiB`（2,094,982 tokens，较早期 6.77 GiB 多 `+1.09 GiB`）。
+| 并发 `C` (`N=4C`) | 蓝区 `cg=92`（Blue）<br>full / **AISBench stable** / TPOT mean (P50) | 开源栈 `cg=92`（Candidate）<br>full / **AISBench stable** / TPOT mean (P50) | Candidate 相对 Blue 收益<br>full / **stable** / TPOT | Blue 实测 `fmin` / `Tmax` | Candidate 实测 `fmin` / `Tmax` |
+|---:|---|---|---|---|---|
+| **512** (2048) | `24.73` / **`36.65`** / `18.87 ms` (`18.94`) | **`26.58`** / **`38.71`** / **`17.73 ms`** (`17.79`) | **`+7.52%`** / **`+5.60%`** / **`-6.04%`** | `625–1175 MHz` / `75°C` | `750–1250 MHz` / `72°C` |
+| **640** (2560) | `25.91` / **`37.59`** / `22.91 ms` (`22.93`) | **`28.31`** / **`41.17`** / **`20.78 ms`** (`20.86`) | **`+9.25%`** / **`+9.51%`** / **`-9.30%`** | `650–975 MHz` / `75°C` | `750–1200 MHz` / `71°C` |
+| **688** (2752) | `25.02` / **`36.44`** / `25.54 ms` (`25.63`) | **`26.85`** / **`38.91`** / **`23.67 ms`** (`23.78`) | **`+7.32%`** / **`+6.78%`** / **`-7.32%`** | `500–1150 MHz` / `78°C` | `700–1300 MHz` / `73°C` |
+| **700** (2800) | `25.13` / **`36.76`** / `25.85 ms` (`25.95`) | **`26.80`** / **`39.10`** / **`24.09 ms`** (`24.19`) | **`+6.62%`** / **`+6.36%`** / **`-6.81%`** | `550–1025 MHz` / `79°C` | `650–1325 MHz` / `75°C` |
 
-### 3.2 Pure P（128K 输入，90.04% 前缀复用，`chunk=8192`，`force_eplb_peak_to_mean=1.1`，`output=1`）
-| 栈 / 日期 | 并发 `C` (`N=4C`) | 成功率 | 全程 QPS | 稳态 QPS (`steady_end`) | TTFT P50 (ms) | 备注 |
-|---|---:|---:|---:|---:|---:|---|
-| Blue `50891361642` (12-27) | `C=48 (192)` | 192/192 | `8.81` | `8.62` | `5,423` | — |
-| Blue `50891361642` (12-27) | `C=64 (256)` | 256/256 | `8.74` | **`8.82`** | `7,292` | — |
-| Blue `50891361642` (12-27) | `C=80 (320)` | 320/320 | **`10.91`** | **`11.47`** | `7,251` | 蓝区峰值档（`C=96` 回落至 `7.62`） |
-| Candidate DeepEP #66 (12-27) | `C=64 (256)` | 256/256 | `6.92` | `6.97` | `9,168` | 慢于蓝区 `-21.0%` |
-| **Candidate DeepEP #89 URMA (12-29)** | `C=64 (256)` | 256/256 | `6.78` | **`7.53`** | `8,575` | 0 编译、`hit=90.04%`；较 #66 提升 `+8.0%`，较蓝区 `C=64` 仍差 `-14.6%`；`C=80` 待补测 |
+- **收益拆解（区分算子收益与温差降频）**：
+  1. 两台蓝区测试机持续满载均撞上 `780–788 W` 功耗墙并发生 8 卡联合降频（蓝区机较开源栈机温度高 `3–4°C`，`fmin` 掉得更深约 `100–200 MHz`）。
+  2. 结合同口径 `cg=128` 温态对测（`+3.6% ~ +5.8%`）与满频 `1650 MHz` 单步 Profiling Amdahl 核算（`MegaMoE 36.9% × 1.092× → +3.4%` + `Attn/MegaMHC → ~+1.1%` = `+4.5%`），上述 `+6.4% ~ +9.5%` 实测领先由 **已证实纯算子软件收益 `~+4.0% ~ +5.8%`** 与 **机台温差/降频差异 `~+2% ~ +3.5%`** 共同组成。
+  3. 开源栈 `C=640`（每卡 80 并发，精确命中 `480` 图）在 786W 降频下仍取得 **`41.17` AISBench 稳态 QPS / `20.78 ms` TPOT**；`C=688/700`（命中 `552` 图，单步计算量 `+15%`）在 786W 功耗墙下因降频加剧反降至 `38.91–39.10` 稳态 QPS / `23.67–24.09 ms` TPOT。
+
+#### (B) 早期 `cg=128 (768)` + `kv_consumer` + `recompute_scheduler_enable=true`（`1017` 权重，供对照）
+| 并发 `C` (`N=4C`) | Blue `v2` (`full` / `stable` / `TPOT P50`) | Candidate `v6` (`full` / `stable` / `TPOT P50`) | 相对收益 |
+|---:|---|---|---|
+| **512** (2048) | `24.47` / `36.19` / `18.92 ms` | `25.88` / — / `18.06 ms` | `+5.8% full` / `-4.5% TPOT` |
+| **640** (2560) | `26.58` / `38.57` / `22.37 ms` | `27.68` / — / `21.15 ms` | `+4.1% full` / `-5.5% TPOT` |
+| **700** (2800) | `25.77` / `37.67` / `25.30 ms` | `26.89` / `38.98` / `24.18 ms` | `+4.4% full` / `+3.5% stable` / `-4.4% TPOT` |
+| **768** (3072) | `27.50` / `39.78` / `25.98 ms` | `28.48` / — / `25.01 ms` | `+3.6% full` / `-3.7% TPOT` |
+
+### 3.2 Pure P（128K 输入，精确 `90.04%` 前缀复用，W4A8，`chunk=8192`，`force_eplb_peak_to_mean=1.1`，`output=1`，主指标为 `full_qps`）
+按评审建议去掉错误的 `1.25 GiB` KV 上限、对齐 `HCCL_BUFFSIZE=1024` 与 `DeepSeek-V4.1-Flash-1214` 权重后的三路同口径对照（全组 **`failed=0`、`preemptions=0`、`cache_hit=0.9004`、`--seed-offset` 避免跨轮缓存污染**）：
+
+| 栈 | 并发 `C` (`N`) | KV 容量 / Token 数 | **全程 QPS (`full_qps`)** | TTFT P50 (ms) | 相对蓝区同档变化 |
+|---|---:|---|---:|---:|---|
+| Blue `50891361642`（原版 Attn + DeepGEMM MoE） | `C=64` (256) | 默认 (`util=0.878`) | `10.89` | `5,221` | 基线 (`C=64`) |
+| Blue `50891361642`（原版 Attn + DeepGEMM MoE） | `C=80` (320) | 默认 (`util=0.878`) | `11.56` | `6,749` | 基线 (`C=80, 4×C`) |
+| Blue `50891361642`（原版 Attn + DeepGEMM MoE） | `C=80` (640) | 默认 (`util=0.878`) | **`11.75`** | `6,705` | 距绿区 `12.05` 仅 `-2.4%` |
+| **Candidate: DeepEP #89 W4A8 + 原版 Attn (`THREE_OP=0`)** | `C=64` (256) | `1.75 GiB` / `245,911` | **`11.34`** | `5,431` | **`+4.1%`**（反超蓝区 `10.89`） |
+| **Candidate: DeepEP #89 W4A8 + 原版 Attn (`THREE_OP=0`)** | `C=80` (320) | `1.75 GiB` / `245,911` | **`11.50`** | `7,035` | **`-0.5%`**（与蓝区 `11.56` 基本持平） |
+| **Candidate: 全开源栈（FlashInfer 3-op ON + MegaMHC + DeepEP #89）** | `C=80` (640) | `2.94 GiB` / `413,860` | **`10.49`** | `7,522` | **`-10.8%`**（较旧 `1.25 GiB` 限容 `6.78` 大涨 `+54.7%`；剩余 `-10.8%` 全部来自 FlashInfer Prefill 3-op `SWA mqsfm +81%` / `mla_epilogue_950 +24%`） |
+
+*(注：开源栈 Pure P 若去掉 `--enforce-eager`，`compile_or_warm_up_model()` 会以 `8192` token 触发 DSpark Draft 层 DeepEP MTE `plan_quantized` 分配 `8.77 GiB` workspace 导致 OOM；需在 `deepep_mega_moe.py` 将 Draft `max_tokens` 限制在 `max_num_seqs × (num_spec_tokens + 1)`。)*
 
 ---
 
